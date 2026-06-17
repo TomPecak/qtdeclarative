@@ -703,22 +703,22 @@ void QQuickWindowPrivate::renderSceneGraph()
 }
 
 QQuickWindowPrivate::QQuickWindowPrivate()
-    : contentItem(nullptr)
-    , dirtyItemList(nullptr)
-    , lastReportedItemDevicePixelRatio(0)
-    , context(nullptr)
-    , renderer(nullptr)
-    , windowManager(nullptr)
-    , renderControl(nullptr)
-    , clearColor(Qt::white)
-    , persistentGraphics(true)
-    , persistentSceneGraph(true)
-    , inDestructor(false)
-    , incubationController(nullptr)
-    , hasActiveSwapchain(false)
-    , hasRenderableSwapchain(false)
-    , swapchainJustBecameRenderable(false)
-    , updatesEnabled(true)
+    : contentItem(nullptr),
+      dirtyItemList(nullptr),
+      lastReportedItemDevicePixelRatio(0),
+      context(nullptr),
+      renderer(nullptr),
+      windowManager(nullptr),
+      renderControl(nullptr),
+      clearColor(Qt::white),
+      persistentGraphics(true),
+      persistentSceneGraph(true),
+      inDestructor(false),
+      incubationController(nullptr),
+      hasActiveSwapchain(false),
+      hasRenderableSwapchain(false),
+      swapchainJustBecameRenderable(false),
+      updatesEnabled(true)
 {
 }
 
@@ -2682,7 +2682,8 @@ QImage QQuickWindow::grabWindow()
 
     if (!d->isRenderable() && !d->renderControl) {
         // backends like software can grab regardless of the window state
-        if (d->windowManager && (d->windowManager->flags() & QSGRenderLoop::SupportsGrabWithoutExpose))
+        if (d->windowManager
+            && (d->windowManager->flags() & QSGRenderLoop::SupportsGrabWithoutExpose))
             return d->windowManager->grab(this);
 
         if (!isSceneGraphInitialized()) {

@@ -75,8 +75,8 @@ void QSGRenderLoop::cleanup()
     for (QQuickWindow *w : s_instance->windows()) {
         QQuickWindowPrivate *wd = QQuickWindowPrivate::get(w);
         if (wd->windowManager == s_instance) {
-           s_instance->windowDestroyed(w);
-           wd->windowManager = nullptr;
+            s_instance->windowDestroyed(w);
+            wd->windowManager = nullptr;
         }
     }
     delete s_instance;

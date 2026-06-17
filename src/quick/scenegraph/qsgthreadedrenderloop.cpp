@@ -2,6 +2,9 @@
 // Copyright (C) 2016 Jolla Ltd, author: <gunnar.sletta@jollamobile.com>
 // SPDX-License-Identifier: LicenseRef-Qt-Commercial OR LGPL-3.0-only OR GPL-2.0-only OR GPL-3.0-only
 
+#include <atomic>
+#include <array>
+#include <algorithm>
 
 #include <QtCore/QMutex>
 #include <QtCore/QWaitCondition>
@@ -216,23 +219,130 @@ private:
     bool waiting;
 };
 
+class FpsMeter : public QObject
+{
+    Q_OBJECT
+
+public:
+    explicit FpsMeter(int sampleCount = 21, QObject *parent = nullptr)
+        : QObject(parent),
+          m_sampleCount(sampleCount > 0 ? sampleCount
+                                        : 1), // Zabezpieczenie przed niepoprawną wartością
+          m_frameTimes(m_sampleCount, 0.0), // Wektor o rozmiarze sampleCount, wypełniony zerami
+          m_currentIndex(0),
+          m_bufferFull(false),
+          m_instanceId(s_instanceCounter.fetch_add(1))
+    {
+    }
+
+public slots:
+    /**
+     * @brief Slot, który należy wywołać po wyrenderowaniu każdej klatki.
+     */
+    void frameRendered()
+    {
+        // Uruchom timer przy pierwszej klatce. Pomiń ją, bo nie mamy czasu odniesienia.
+        if (!m_timer.isValid()) {
+            m_timer.start();
+            return;
+        }
+
+        // Pobierz czas, który upłynął od ostatniej klatki (w milisekundach)
+        const double frameTimeMs = m_timer.nsecsElapsed() / 1000000.0;
+        m_timer.restart();
+
+        // qDebug() << "FPS Frame Time: " << frameTimeMs << "[ms]";
+
+        // Zapisz czas w naszym buforze cyklicznym
+        m_frameTimes[m_currentIndex] = frameTimeMs;
+        m_currentIndex = (m_currentIndex + 1) % m_sampleCount;
+
+        // Oznacz bufor jako pełny, gdy wskaźnik wróci na początek
+        if (!m_bufferFull && m_currentIndex == 0) {
+            m_bufferFull = true;
+        }
+
+        // Obliczaj FPS tylko wtedy, gdy mamy zebraną pełną pulę próbek
+        if (m_bufferFull) {
+            calculateMedianAndEmitFps();
+        }
+    }
+
+signals:
+    void fpsChanged(double fps);
+
+private:
+    void calculateMedianAndEmitFps()
+    {
+        // Stwórz kopię bufora, ponieważ nth_element modyfikuje kolekcję
+        std::vector<double> times_copy = m_frameTimes;
+
+        // Znajdź iterator do pozycji, na której powinna znaleźć się mediana
+        auto median_iterator = times_copy.begin() + m_sampleCount / 2;
+
+        // Przegrupuj wektor tak, aby mediana znalazła się na właściwej pozycji.
+        // To jest znacznie szybsze niż pełne sortowanie.
+        std::nth_element(times_copy.begin(), median_iterator, times_copy.end());
+
+        // Pobierz wartość mediany
+        double medianTimeMs = *median_iterator;
+
+        // Dla parzystej liczby próbek (mniej typowy przypadek), mediana jest średnią
+        // dwóch środkowych elementów. Musimy znaleźć drugi z nich.
+        if (m_sampleCount % 2 == 0) {
+            auto prev_median_iterator = times_copy.begin() + (m_sampleCount / 2) - 1;
+            // Znajdź największy element w lewej (mniejszej) połówce
+            std::nth_element(times_copy.begin(), prev_median_iterator, median_iterator);
+            medianTimeMs = (medianTimeMs + *prev_median_iterator) / 2.0;
+        }
+
+        // Unikaj dzielenia przez zero, jeśli czas klatki jest znikomy
+        if (medianTimeMs < 0.00001) {
+            return;
+        }
+
+        // Oblicz FPS na podstawie mediany czasu klatki
+        const double fps = 1000.0 / medianTimeMs;
+
+        // Wypisz wynik na konsolę, zgodnie z prośbą
+        qDebug() << "FPS(" << m_instanceId << "):" << qRound(fps);
+
+        // Wyemituj sygnał, aby inne części aplikacji mogły użyć tej wartości
+        emit fpsChanged(fps);
+    }
+
+    QElapsedTimer m_timer;
+    const int m_sampleCount;
+    std::vector<double> m_frameTimes;
+    int m_currentIndex;
+    bool m_bufferFull;
+
+    // <<< ZMIANA: Pola do zarządzania ID
+    const int m_instanceId;
+    static std::atomic<int> s_instanceCounter;
+};
+
+std::atomic<int> FpsMeter::s_instanceCounter{ 0 };
 
 class QSGRenderThread : public QThread
 {
     Q_OBJECT
 public:
     QSGRenderThread(QSGThreadedRenderLoop *w, QSGRenderContext *renderContext)
-        : wm(w)
-        , rhi(nullptr)
-        , ownRhi(true)
-        , offscreenSurface(nullptr)
-        , animatorDriver(nullptr)
-        , pendingUpdate(0)
-        , sleeping(false)
-        , syncResultedInChanges(false)
-        , active(false)
-        , window(nullptr)
-        , stopEventProcessing(false)
+        : wm(w),
+          rhi(nullptr),
+          ownRhi(true),
+          offscreenSurface(nullptr),
+          animatorDriver(nullptr),
+          pendingUpdate(0),
+          sleeping(false),
+          syncResultedInChanges(false),
+          active(false),
+          window(nullptr),
+          stopEventProcessing(false),
+          busy(false),
+          repaintRequest(false),
+          fpsMeter(21, this)
     {
         sgrc = static_cast<QSGDefaultRenderContext *>(renderContext);
 #if defined(Q_OS_QNX) || defined(Q_OS_INTEGRITY)
@@ -296,6 +406,9 @@ public:
     bool sleeping;
     bool syncResultedInChanges;
 
+    std::atomic_bool busy;
+    std::atomic_bool repaintRequest;
+
     volatile bool active;
 
     QMutex mutex;
@@ -316,6 +429,7 @@ public:
     // Local event queue stuff...
     bool stopEventProcessing;
     QSGRenderThreadEventQueue eventQueue;
+    FpsMeter fpsMeter;
 };
 
 bool QSGRenderThread::event(QEvent *e)
@@ -779,6 +893,7 @@ void QSGRenderThread::syncAndRender()
         } else {
             lastCompletedGpuTime = cd->swapchain->currentFrameCommandBuffer()->lastCompletedGpuTime();
         }
+
         d->fireFrameSwapped();
     } else {
         Q_TRACE(QSG_render_exit);
@@ -792,6 +907,14 @@ void QSGRenderThread::syncAndRender()
         if (cd->swapchain && rhi->isRecordingFrame())
             rhi->endFrame(cd->swapchain, QRhi::SkipPresent);
     }
+
+    // frame swapped or failed, rendering done, thread is ready for processing next
+    // frame
+    busy = false;
+    if (repaintRequest && this->window)
+        QCoreApplication::postEvent(this->window, new QEvent(QEvent::UpdateRequest),
+                                    Qt::HighEventPriority + 1);
+    repaintRequest = false;
 
     qCDebug(QSG_LOG_RENDERLOOP, QSG_RT_PAD, "- rendering done");
 
@@ -835,6 +958,8 @@ void QSGRenderThread::syncAndRender()
                     lastCompletedGpuTime * 1000.0);
         }
     }
+
+    fpsMeter.frameRendered();
 
     Q_TRACE(QSG_swap_exit);
     Q_QUICK_SG_PROFILE_END(QQuickProfiler::SceneGraphRenderLoopFrame,
@@ -1400,8 +1525,13 @@ void QSGThreadedRenderLoop::handleUpdateRequest(QQuickWindow *window)
         return;
     }
     Window *w = windowFor(window);
-    if (w)
+    if (w) {
+        if (w->thread->busy) {
+            w->thread->repaintRequest = true;
+            return;
+        }
         polishAndSync(w);
+    }
 }
 
 void QSGThreadedRenderLoop::maybeUpdate(QQuickWindow *window)
@@ -1626,10 +1756,22 @@ void QSGThreadedRenderLoop::polishAndSync(Window *w, bool inExpose)
                 int(elapsedSinceLastMs));
     }
     Q_QUICK_SG_PROFILE_START(QQuickProfiler::SceneGraphPolishAndSync);
+
+    // Q_TRACE(QSG_animations_entry);
+
+    if (m_animation_driver->isRunning()) {
+        m_animation_driver->advance();
+    }
+
+    // Q_TRACE(QSG_animations_exit);
+    // Q_QUICK_SG_PROFILE_END(QQuickProfiler::SceneGraphPolishAndSync,
+    //                        QQuickProfiler::SceneGraphPolishAndSyncAnimations);
+
     Q_TRACE(QSG_polishItems_entry);
 
     QQuickWindowPrivate *d = QQuickWindowPrivate::get(window);
     m_inPolish = true;
+
     d->polishItems();
     m_inPolish = false;
 
@@ -1661,9 +1803,12 @@ void QSGThreadedRenderLoop::polishAndSync(Window *w, bool inExpose)
                               QQuickProfiler::SceneGraphPolishAndSyncWait);
     Q_TRACE(QSG_sync_entry);
 
+    w->thread->busy = true; // busy flag must be set before waitConditions because of threads may
+                            // start not equal after wait conditions
     w->thread->waitCondition.wait(&w->thread->mutex);
     m_lockedForSync = false;
     w->thread->mutex.unlock();
+
     qCDebug(QSG_LOG_RENDERLOOP, "- unlock after sync");
 
     if (profileFrames)
@@ -1681,9 +1826,9 @@ void QSGThreadedRenderLoop::polishAndSync(Window *w, bool inExpose)
     // isVSyncDependent() == true, if not then we always use the driver and
     // just advance here)
     if (m_animation_timer == 0 && m_animation_driver->isRunning()) {
-        auto advanceAnimations = [this, window=QPointer(window)] {
+        auto advanceAnimations = [this, window = QPointer(window)] {
             qCDebug(QSG_LOG_RENDERLOOP, "- advancing animations");
-            m_animation_driver->advance();
+            // m_animation_driver->advance();
             qCDebug(QSG_LOG_RENDERLOOP, "- animations done..");
 
             // We need to trigger another update round to keep all animations
@@ -1701,7 +1846,7 @@ void QSGThreadedRenderLoop::polishAndSync(Window *w, bool inExpose)
             if (window)
                 window->requestUpdate();
 
-            emit timeToIncubate();
+            // emit timeToIncubate();
         };
 
 #if defined(Q_OS_APPLE)
@@ -1727,13 +1872,15 @@ void QSGThreadedRenderLoop::polishAndSync(Window *w, bool inExpose)
     }
 
     if (profileFrames) {
-        qCDebug(QSG_LOG_TIME_RENDERLOOP, "[window %p][gui thread] Frame prepared, polish=%d ms, lock=%d ms, blockedForSync=%d ms, animations=%d ms",
-                window,
-                int(polishTime / 1000000),
-                int((waitTime - polishTime) / 1000000),
+        qCDebug(QSG_LOG_TIME_RENDERLOOP,
+                "[window %p][gui thread] Frame prepared, polish=%d ms, lock=%d ms, "
+                "blockedForSync=%d ms, animations=%d ms",
+                window, int(polishTime / 1000000), int((waitTime - polishTime) / 1000000),
                 int((syncTime - waitTime) / 1000000),
                 int((timer.nsecsElapsed() - syncTime) / 1000000));
     }
+
+    emit timeToIncubate();
 
     Q_TRACE(QSG_animations_exit);
     Q_QUICK_SG_PROFILE_END(QQuickProfiler::SceneGraphPolishAndSync,
@@ -1749,8 +1896,8 @@ bool QSGThreadedRenderLoop::event(QEvent *e)
         QTimerEvent *te = static_cast<QTimerEvent *>(e);
         if (te->timerId() == m_animation_timer) {
             qCDebug(QSG_LOG_RENDERLOOP, "- ticking non-render thread timer");
-            m_animation_driver->advance();
-            emit timeToIncubate();
+            // m_animation_driver->advance();
+            // emit timeToIncubate();
             return true;
         }
         break;

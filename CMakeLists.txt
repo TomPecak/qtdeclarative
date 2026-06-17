@@ -62,3 +62,5 @@ if(NOT QT_FEATURE_temporaryfile)
     return()
 endif()
 qt_build_repo()
+
+add_subdirectory(my_examples/)
